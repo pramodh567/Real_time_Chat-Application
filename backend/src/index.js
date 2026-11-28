@@ -2,48 +2,94 @@ import express from "express";
 import dotenv from "dotenv";
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import path from "path";
 
 import { connectDB } from "./lib/db.js";
 import authRoutes from "./routes/auth.route.js";
 import messageRoutes from "./routes/message.route.js";
 import { app, server } from "./lib/socket.js";
 
-// Load environment variables
 dotenv.config();
 
-// Define port and path
 const PORT = process.env.PORT || 5001;
-const __dirname = path.resolve();
 
-// Middleware
-app.use(express.json());
+const allowedOrigins = new Set(
+  [
+    "http://localhost:5173",
+    ...(process.env.CLIENT_URL || "").split(","),
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "",
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : "",
+  ]
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "10mb" }));
 app.use(cookieParser());
 app.use(
   cors({
-    origin: "http://localhost:5173",
+    origin(origin, callback) {
+      // Requests from the same origin do not send an Origin header in every
+      // context; permit those and known local/Vercel project origins.
+      if (!origin || allowedOrigins.has(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error("Origin is not allowed by CORS"));
+    },
     credentials: true,
   })
 );
 
-// Routes
+// Reuse a warm MongoDB connection on Vercel. A failed connection is not cached,
+// so a later invocation can retry instead of inheriting a rejected promise.
+let dbConnectionPromise;
+const ensureDB = async () => {
+  if (!dbConnectionPromise) {
+    dbConnectionPromise = connectDB().catch((error) => {
+      dbConnectionPromise = null;
+      throw error;
+    });
+  }
+  return dbConnectionPromise;
+};
+
+app.use("/api", async (req, res, next) => {
+  try {
+    await ensureDB();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/health", (req, res) => {
+  res.status(200).json({ status: "ok", database: "connected" });
+});
+
 app.use("/api/auth", authRoutes);
 app.use("/api/messages", messageRoutes);
 
-// Serve frontend in production
-if (process.env.NODE_ENV === "production") {
-  app.use(express.static(path.join(__dirname, "../frontend/dist")));
-  app.get("*", (req, res) => {
-    res.sendFile(path.join(__dirname, "../frontend", "index.html"));
-  });
+app.use((err, req, res, next) => {
+  console.error("Application error:", err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ message: "Internal Server Error" });
+});
+
+// Local development uses a regular listener. Vercel imports the exported
+// HTTP server and manages its lifecycle itself.
+if (process.env.VERCEL !== "1") {
+  ensureDB()
+    .then(() => {
+      server.listen(PORT, () => {
+        console.log(`🚀 Server is running on PORT: ${PORT}`);
+      });
+    })
+    .catch((error) => {
+      console.error("Unable to start server:", error);
+      process.exitCode = 1;
+    });
 }
 
-// Connect DB first, then start server
-const startServer = async () => {
-  await connectDB();
-  server.listen(PORT, () => {
-    console.log("🚀 Server is running on PORT:", PORT);
-  });
-};
-
-startServer(); // Call the async start function
+export default app;
