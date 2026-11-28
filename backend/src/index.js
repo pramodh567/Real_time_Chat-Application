@@ -2,6 +2,7 @@ import express from "express";
 import dotenv from "dotenv";
 import cookieParser from "cookie-parser";
 import cors from "cors";
+import path from "path";
 
 import { connectDB } from "./lib/db.js";
 import authRoutes from "./routes/auth.route.js";
@@ -70,6 +71,18 @@ app.get("/api/health", (req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/messages", messageRoutes);
+
+// The frontend build is copied to /public by the root build script.
+// Serve its assets and provide React Router's SPA fallback from Express.
+app.use(express.static(path.join(process.cwd(), "public")));
+app.get("*", (req, res, next) => {
+  if (req.path.startsWith("/api/") || req.path.startsWith("/socket.io/")) {
+    return next();
+  }
+  res.sendFile(path.join(process.cwd(), "public", "index.html"), (error) => {
+    if (error) next(error);
+  });
+});
 
 app.use((err, req, res, next) => {
   console.error("Application error:", err);
